@@ -143,6 +143,13 @@ local state = {
   liked_ids = {},
   radio = true,
   is_repeat = false,
+  repeat_all = false,
+  playlist = false,
+  played = {},
+  wave_fill_at = 0,
+  similar_seen = {},
+  similar_requests = 0,
+  wave_batches = {},
   wave_mode = false,
   wave_batch_id = "",
   -- сессия «Моей волны» нового API (/rotor/session); пусто — старый /rotor/station
@@ -269,12 +276,12 @@ local function build_snapshot()
   local next_list = {}
   for _, t in ipairs(state.queue) do
     next_list[#next_list + 1] = t
-    if #next_list >= 20 then break end
+    if #next_list >= 50 then break end
   end
-  if #next_list < 20 and (state.radio or state.wave_mode) then
+  if #next_list < 50 and (state.radio or state.wave_mode) then
     for _, t in ipairs(state.related) do
       next_list[#next_list + 1] = t
-      if #next_list >= 20 then break end
+      if #next_list >= 50 then break end
     end
   end
   local liked_list = {}
@@ -304,6 +311,9 @@ local function build_snapshot()
     dur = dur,
     next = arr(next_list),
     queue = #state.queue,
+    wave = state.wave_mode,
+    can_reorder = true,
+    repeat_mode = state.is_repeat and "one" or state.repeat_all and "all" or "off",
     radio = state.radio,
     ["repeat"] = state.is_repeat,
     liked = active and tr.ID ~= "" and (state.liked_ids[tr.ID] == true) or false,
@@ -425,6 +435,14 @@ local function parse_artists(artists)
   return table.concat(authors, ", ")
 end
 
+local function editorial(v)
+  local owner = type(v.owner) == "table" and v.owner or {}
+  local login = trim(owner.login):lower()
+  return value_id_str(owner.uid or v.uid) == "103372440" or login == "music-blog"
+    or login == "yandex-music" or login == "yamusic"
+    or (login == "" and norm(owner.name) == norm("Яндекс Музыка"))
+end
+
 local function parse_album_item(v)
   if type(v) ~= "table" then return nil end
   local id = value_id_str(v.id or v.ID)
@@ -464,14 +482,6 @@ local function playlist_cover(v)
     if type(raw) == "string" and trim(raw) ~= "" then return cover_url(raw) end
   end
   return ""
-end
-
-local function editorial(v)
-  local owner = type(v.owner) == "table" and v.owner or {}
-  local login = trim(owner.login):lower()
-  return value_id_str(owner.uid or v.uid) == "103372440" or login == "music-blog"
-    or login == "yandex-music" or login == "yamusic"
-    or (login == "" and norm(owner.name) == norm("Яндекс Музыка"))
 end
 
 local function parse_playlist_item(v)
@@ -708,7 +718,7 @@ end
 local function api_similar(track_id)
   local id = trim(track_id)
   if id == "" then return {} end
-  local ok, r = pcall(api_request, "GET", "/tracks/" .. jarvis.urlencode(id) .. "/similar")
+  local ok, r = pcall(api_request, "GET", "/tracks/" .. jarvis.urlencode(id) .. "/similar", nil, nil, 2200)
   if not ok or type(r) ~= "table" then return {} end
   return parse_tracks_array(r.similarTracks)
 end
@@ -1093,11 +1103,17 @@ local function start_track(track, start_sec)
   state.error = ""
   record_history(track)
 
-  if state.radio and not state.wave_mode and #state.related == 0 then
-    local sim = api_similar(track.ID)
-    for _, t in ipairs(sim) do
-      if t.ID ~= track.ID then
-        state.related[#state.related + 1] = t
+  if state.radio and not state.playlist and not state.repeat_all and not state.wave_mode and start_sec < 0.5 then
+    state.similar_requests = 0
+    state.wave_fill_at = jarvis.now() + 1500
+    if #state.related == 0 then
+      state.similar_seen = { [track.ID] = true }
+      for _, t in ipairs(api_similar(track.ID)) do
+        if not state.similar_seen[t.ID] then
+          state.similar_seen[t.ID] = true
+          state.related[#state.related + 1] = t
+          if #state.related >= 50 then break end
+        end
       end
     end
   end
@@ -1109,6 +1125,8 @@ local function start_track(track, start_sec)
   })
   state.audio_gen = tonumber(res and res.generation) or (state.audio_gen + 1)
   if state.wave_mode and start_sec < 0.5 then
+    state.wave_batch_id = state.wave_batches[track.ID] or state.wave_batch_id
+    state.wave_batches[track.ID] = nil
     -- всё сыгранное в волне уходит Яндексу в queue следующего запроса
     local key = wave_key(track.ID, track.AlbumID)
     local played = state.wave_played
@@ -1122,7 +1140,13 @@ end
 begin_batch = function(tracks, wave_mode, batch_id, replace_queue)
   local first = table.remove(tracks, 1)
   if not first then error("Список треков пуст") end
+  state.played = tracks.prefix or {}
+  state.playlist = replace_queue
+  if not replace_queue then state.repeat_all = false end
+  state.wave_batches = {}
+  state.wave_fill_at = jarvis.now() + 1500
   if replace_queue then
+    state.related = {}
     state.queue = {}
     for _, t in ipairs(tracks) do
       state.queue[#state.queue + 1] = t
@@ -1130,13 +1154,15 @@ begin_batch = function(tracks, wave_mode, batch_id, replace_queue)
   else
     -- Волна: старая очередь («Мне нравится», плейлист) больше не должна играть
     -- раньше треков волны, иначе после первого трека волны шли лайкнутые.
-    if wave_mode then state.queue = {} end
+    state.queue = {}
     state.related = {}
     for _, t in ipairs(tracks) do
+      if wave_mode then state.wave_batches[t.ID] = batch_id end
       state.related[#state.related + 1] = t
     end
   end
   state.wave_mode = wave_mode
+  if not wave_mode then state.wave_session = "" end
   if batch_id then state.wave_batch_id = batch_id end
   state.consecutive_errors = 0
   return start_track(first, 0)
@@ -1162,13 +1188,20 @@ local function advance_next(skip_feedback)
   if state.wave_mode and skip_feedback and state.track.ID ~= "" then
     api_wave_feedback(state.wave_batch_id, "skip", state.track.ID, state.pos or 0)
   end
-  if state.is_repeat and state.track.ID ~= "" then
+  if state.is_repeat and not skip_feedback and state.track.ID ~= "" then
     return start_track(state.track, 0)
+  end
+  if state.playlist or state.repeat_all then
+    if state.track.ID ~= "" then state.played[#state.played + 1] = state.track end
+    if #state.queue == 0 and state.repeat_all and #state.related == 0 then
+      state.queue, state.played = state.played, {}
+    end
   end
   if #state.queue > 0 then
     local nxt = table.remove(state.queue, 1)
     return start_track(nxt, 0)
   end
+  if state.playlist then halt(false) return nil end
   if (state.radio or state.wave_mode) and #state.related > 0 then
     local nxt = table.remove(state.related, 1)
     return start_track(nxt, 0)
@@ -1264,6 +1297,8 @@ end
 
 local function start_wave()
   local bid, tracks = api_wave_start()
+  state.is_repeat = false
+  state.repeat_all = false
   local list_copy = {}
   for _, t in ipairs(tracks) do list_copy[#list_copy + 1] = t end
   return begin_batch(list_copy, true, bid, false)
@@ -1278,6 +1313,8 @@ local function play_liked(shuffle, queue_only, index)
   local tracks = {}
   local from = math.max(1, math.floor(tonumber(index) or 0) + 1)
   if from > #all then from = 1 end
+  tracks.prefix = {}
+  for k = 1, from - 1 do tracks.prefix[k] = all[k] end
   for k = from, #all do tracks[#tracks + 1] = all[k] end
   if shuffle then shuffle_list(tracks) end
   if queue_only and is_active() then
@@ -1360,6 +1397,60 @@ local function collection_tracks(id)
 end
 
 
+-- Подгружаем по одной порции после старта звука. Передаём Яндексу очередь
+-- отдельно от истории, не посылая события прослушивания для будущих треков.
+local function fill_wave()
+  if not state.wave_mode or state.playlist or state.repeat_all or state.wave_session == "" or
+    #state.related + #state.queue >= 50 or jarvis.now() < state.wave_fill_at then return end
+  state.wave_fill_at = jarvis.now() + 5000
+  local keys, seen = {}, { [state.track.ID] = true }
+  for _, key in ipairs(state.wave_played) do
+    keys[#keys + 1] = key
+    seen[key:match("^[^:]+")] = true
+  end
+  for _, list in ipairs({state.queue, state.related}) do
+    for _, tr in ipairs(list) do
+      seen[tr.ID] = true
+      keys[#keys + 1] = wave_key(tr.ID, tr.AlbumID)
+    end
+  end
+  local ok, r = pcall(api_request, "POST", "/rotor/session/" .. jarvis.urlencode(state.wave_session) .. "/tracks",
+    jarvis.json.encode({ queue = arr(keys) }), JSON_HEADERS, 2000)
+  local before = #state.related
+  if ok and type(r) == "table" then
+    for _, tr in ipairs(parse_tracks_array(r.sequence)) do
+      if #state.related + #state.queue >= 50 then break end
+      if not seen[tr.ID] then
+        seen[tr.ID] = true
+        state.wave_batches[tr.ID] = trim(r.batchId)
+        state.related[#state.related + 1] = tr
+      end
+    end
+  end
+  if before == #state.related then state.wave_fill_at = jarvis.now() + 60000 end
+end
+
+-- Похожие треки от сервиса приходят небольшими порциями. Дополняем
+-- только автоматическую очередь, не меняя порядок ручного списка.
+local function fill_similar()
+  if not state.radio or state.wave_mode or state.playlist or state.repeat_all or state.similar_requests >= 4
+    or #state.related + #state.queue >= 50 or jarvis.now() < state.wave_fill_at then return end
+  local seed = state.related[#state.related - state.similar_requests]
+  if not seed then return end
+  state.wave_fill_at = jarvis.now() + 5000
+  state.similar_requests = state.similar_requests + 1
+  local seen = state.similar_seen
+  seen[state.track.ID] = true
+  for _, tr in ipairs(state.queue) do seen[tr.ID] = true end
+  for _, tr in ipairs(api_similar(seed.ID)) do
+    if not seen[tr.ID] then
+      seen[tr.ID] = true
+      state.related[#state.related + 1] = tr
+      if #state.related + #state.queue >= 50 then break end
+    end
+  end
+end
+
 local function on_tick()
   if not (state.phase == "playing" or state.phase == "buffering") then
     return
@@ -1376,6 +1467,7 @@ local function on_tick()
       state.dur = tonumber(ast.dur)
     end
     state.consecutive_errors = 0
+    if state.wave_mode then fill_wave() else fill_similar() end
   elseif ast.ended then
     local err = trim(ast.error)
     if err ~= "" then
@@ -1496,11 +1588,11 @@ function music(req)
       local res = play_liked(shuffle, false)
       return ok_reply(res.track or res)
     end
-    local tracks = api_search(q, 10)
+    local tracks = api_search(q, 1)
     if #tracks == 0 then
       error("Ничего не нашёл в Яндекс Музыке по запросу «" .. q .. "»")
     end
-    local tr = begin_batch(tracks, false, "", true)
+    local tr = begin_batch(tracks, false, "", false)
     return ok_reply(tr)
   elseif op == "propose" then
     error("Не поддерживается")
@@ -1530,6 +1622,9 @@ function music(req)
     local id = trim(args.id)
     if id == "" then error("Не указан id трека") end
     local tr = api_track_by_id(id)
+    state.wave_mode, state.playlist, state.repeat_all = false, false, false
+    state.related, state.queue, state.played = {}, {}, {}
+    state.wave_session, state.wave_batches = "", {}
     start_track(tr, 0)
     return ok_reply(tr)
   elseif op == "play_liked" then
@@ -1543,7 +1638,8 @@ function music(req)
     local function from_index(tracks)
       local idx = math.floor(tonumber(args.index) or 0)
       if idx <= 0 or idx >= #tracks then return tracks end
-      local out = {}
+      local out = { prefix = {} }
+      for k = 1, idx do out.prefix[k] = tracks[k] end
       for k = idx + 1, #tracks do out[#out + 1] = tracks[k] end
       return out
     end
@@ -1667,8 +1763,12 @@ function music(req)
     return ok_reply(state.radio)
   elseif op == "repeat" then
     local on = args.on
-    if on == nil then on = not state.is_repeat end
-    state.is_repeat = (on == true)
+    if args.mode ~= nil then on = args.mode == "one"
+    elseif on == nil then on = not state.is_repeat end
+    state.repeat_all = args.mode == "all"
+    state.is_repeat = on == true
+    -- Смена режима не должна превращать рекомендации в конечный плейлист.
+    if not state.playlist and not state.repeat_all then state.played = {} end
     return ok_reply(state.is_repeat)
   elseif op == "search" then
     local items = api_search(trim(args.query), 20, args.type)
@@ -1693,36 +1793,47 @@ function music(req)
     local tracks, c_title = collection_tracks(args.id)
     if not tracks then error("Неверный id плейлиста") end
     return ok_reply({ items = arr(tracks), tracks = arr(tracks), title = c_title or "" })
-  elseif op == "queue_remove" or op == "unqueue" then
-    local idx = tonumber(args.index)
-    if idx and idx >= 0 and idx < #state.queue then
-      table.remove(state.queue, math.floor(idx) + 1)
+  elseif op == "queue_move" or op == "queue_remove" or op == "unqueue" or op == "queue_play" then
+    -- Индексы в панели общие для очереди и продолжения волны.
+    local function locate(index, expected)
+      local n = tonumber(index)
+      if not n or n < 0 or n ~= math.floor(n) then error("Неверная позиция") end
+      local list, pos = state.queue, n + 1
+      if pos > #list and (state.radio or state.wave_mode) then
+        list, pos = state.related, pos - #state.queue
+      end
+      local tr = list[pos]
+      if not tr or (type(expected) == "string" and expected ~= tr.ID) then
+        error("Очередь уже изменилась")
+      end
+      return list, pos, tr
+    end
+    local list, pos, tr = locate(args.index, args.expected)
+    if op == "queue_move" then
+      local dest, to = locate(args.to, args.target)
+      table.remove(list, pos)
+      if list == dest then
+        table.insert(list, to, tr)
+      else
+        while #state.queue < args.to do
+          table.insert(state.queue, table.remove(state.related, 1))
+        end
+        table.insert(state.queue, args.to + 1, tr)
+      end
+    else
+      if op == "queue_play" then
+        local previous = state.track
+        start_track(tr, 0)
+        if (state.playlist or state.repeat_all) and previous.ID ~= "" then state.played[#state.played + 1] = previous end
+      end
+      table.remove(list, pos)
+      if op == "queue_play" then return ok_reply(tr) end
     end
     return ok_reply(build_snapshot())
   elseif op == "queue_clear" then
     state.queue = {}
     state.related = {}
     return ok_reply(build_snapshot())
-  elseif op == "queue_play" then
-    local idx = tonumber(args.index) or 0
-    if idx >= 0 and idx < #state.queue then
-      local pos = math.floor(idx) + 1
-      local tr = state.queue[pos]
-      if type(args.expected) == "string" and args.expected ~= tr.ID then error("Очередь уже изменилась") end
-      start_track(tr, 0)
-      table.remove(state.queue, pos)
-      return ok_reply(tr)
-    elseif #state.related > 0 then
-      local r_idx = math.floor(idx) - #state.queue + 1
-      local tr = state.related[r_idx]
-      if tr then
-        if type(args.expected) == "string" and args.expected ~= tr.ID then error("Очередь уже изменилась") end
-        start_track(tr, 0)
-        table.remove(state.related, r_idx)
-        return ok_reply(tr)
-      end
-    end
-    error("Трек в очереди не найден")
   elseif op == "account" then
     local info = account_status()
     return ok_reply({ signed_in = true, login = info.login, display_name = info.display_name, has_plus = info.has_plus })
